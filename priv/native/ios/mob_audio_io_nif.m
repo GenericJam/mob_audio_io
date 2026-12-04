@@ -265,10 +265,12 @@ static const char *wanted_input(void) {
     return uid;
 }
 
+static char g_pref_missing[MAI_DEVICE_MAX]; /* the UID last logged missing (g_lock) */
+
 /* (g_lock held) Make `uid` the session's preferred input ("": back to the
  * system's choice); whether it is now. g_pref_uid records it only then, so
  * follow_preferred_input tries a missing port again. The detail of a
- * failure goes to `s` (NULL: logged). */
+ * failure goes to `s` (NULL: logged, a missing port once). */
 static bool set_preferred_input(const char *uid, mai_stream *s) {
     AVAudioSession *as = [AVAudioSession sharedInstance];
     NSError *err = nil;
@@ -285,13 +287,20 @@ static bool set_preferred_input(const char *uid, mai_stream *s) {
         if (!port) {
             char buf[MAI_ERRMAX];
             snprintf(buf, sizeof buf, "no input port with UID %s (%lu available)", uid, (unsigned long)ports.count);
-            if (s) mai__set_error(s, buf);
-            else os_log(OS_LOG_DEFAULT, "[mob_audio_io] %{public}s", buf);
+            if (s) {
+                mai__set_error(s, buf);
+            } else if (strcmp(g_pref_missing, uid) != 0) {
+                os_log(OS_LOG_DEFAULT, "[mob_audio_io] %{public}s", buf);
+                snprintf(g_pref_missing, sizeof g_pref_missing, "%s", uid);
+            }
         } else if (!(ok = [as setPreferredInput:port error:&err])) {
             set_ns_error(s, "setPreferredInput", err);
         }
     }
-    if (ok) snprintf(g_pref_uid, sizeof g_pref_uid, "%s", uid);
+    if (ok) {
+        snprintf(g_pref_uid, sizeof g_pref_uid, "%s", uid);
+        g_pref_missing[0] = 0;
+    }
     return ok;
 }
 
@@ -309,23 +318,29 @@ static int64_t g_pref_retry_at, g_pref_check_at; /* (g_lock) */
 
 /* (g_lock held) An input stream that asked for a device may have closed
  * (mai_nif.c has no close hook), or the session may no longer prefer its
- * port (it went away and came back): prefer what the open ones ask for
- * now. A port that can't be preferred is tried again after
- * FOLLOW_RETRY_NS; the session's own preferredInput is looked at as
- * often. */
+ * port (it went away and came back, or other code preferred another): the
+ * open streams' wish wins, within FOLLOW_RETRY_NS. A port that can't be
+ * preferred is tried again after FOLLOW_RETRY_NS; the session's own
+ * preferredInput is looked at as often. */
 static void follow_preferred_input(void) {
     if (!g_session_active || !g_session_applied || !g_applied.record) return;
     const char *uid = wanted_input();
     int64_t now = mai_now_ns();
     if (now < g_pref_retry_at) return;
     @autoreleasepool {
-        if (strcmp(uid, g_pref_uid) == 0) {
+        NSString *cur = nil;
+        bool again = strcmp(uid, g_pref_uid) == 0;
+        if (again) {
             if (!uid[0] || now < g_pref_check_at) return;
             g_pref_check_at = now + FOLLOW_RETRY_NS;
-            NSString *cur = [AVAudioSession sharedInstance].preferredInput.UID;
+            cur = [AVAudioSession sharedInstance].preferredInput.UID;
             if (cur && strcmp(cur.UTF8String, uid) == 0) return;
         }
-        if (!set_preferred_input(uid, NULL)) g_pref_retry_at = now + FOLLOW_RETRY_NS;
+        if (!set_preferred_input(uid, NULL))
+            g_pref_retry_at = now + FOLLOW_RETRY_NS;
+        else if (again)
+            os_log(OS_LOG_DEFAULT, "[mob_audio_io] preferred input %{public}s again (the session preferred %{public}s)",
+                   uid, cur ? cur.UTF8String : "none");
     }
 }
 

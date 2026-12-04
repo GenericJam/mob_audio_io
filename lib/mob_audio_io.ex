@@ -258,6 +258,8 @@ defmodule MobAudioIo do
   iOS has one input for every stream (the session's preferred input): the
   newest open input stream's device, when one asks for a device, else the
   system's choice. When that stream closes, the next newest's applies.
+  While a stream asks for a device the plugin keeps it preferred (within
+  2 s), also over a preference the app sets itself.
 
   The stream closes when `owner` exits.
   """
