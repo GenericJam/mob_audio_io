@@ -558,7 +558,8 @@ static const char *be_start(mai_stream *s) {
 static void be_close(mai_stream *s) {
     android_side *d = side_of(s);
     bool out_stopped = stop_one(s->be), in_stopped = stop_one(s->be2);
-    if (!out_stopped || !in_stopped) mai__set_error(s, "close: AAudio had not stopped the stream after 1 s");
+    if ((!out_stopped || !in_stopped) && !s->last_error[0])
+        mai__set_error(s, "close: AAudio had not stopped the stream after 1 s");
     usleep(10000);
     close_streams(s->be, s->be2);
     s->be = s->be2 = NULL;

@@ -305,19 +305,26 @@ static const char *prefer_input(mai_stream *s) {
     return (set_preferred_input(uid, own ? s : NULL) || !own) ? NULL : "invalid_device";
 }
 
-static int64_t g_pref_retry_at; /* (g_lock) */
+static int64_t g_pref_retry_at, g_pref_check_at; /* (g_lock) */
 
 /* (g_lock held) An input stream that asked for a device may have closed
- * (mai_nif.c has no close hook), or its port come back: prefer what the
- * open ones ask for now. A port that can't be preferred is tried again
- * after FOLLOW_RETRY_NS. */
+ * (mai_nif.c has no close hook), or the session may no longer prefer its
+ * port (it went away and came back): prefer what the open ones ask for
+ * now. A port that can't be preferred is tried again after
+ * FOLLOW_RETRY_NS; the session's own preferredInput is looked at as
+ * often. */
 static void follow_preferred_input(void) {
     if (!g_session_active || !g_session_applied || !g_applied.record) return;
     const char *uid = wanted_input();
-    if (strcmp(uid, g_pref_uid) == 0) return;
     int64_t now = mai_now_ns();
     if (now < g_pref_retry_at) return;
     @autoreleasepool {
+        if (strcmp(uid, g_pref_uid) == 0) {
+            if (!uid[0] || now < g_pref_check_at) return;
+            g_pref_check_at = now + FOLLOW_RETRY_NS;
+            NSString *cur = [AVAudioSession sharedInstance].preferredInput.UID;
+            if (cur && strcmp(cur.UTF8String, uid) == 0) return;
+        }
         if (!set_preferred_input(uid, NULL)) g_pref_retry_at = now + FOLLOW_RETRY_NS;
     }
 }
