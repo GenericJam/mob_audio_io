@@ -22,7 +22,9 @@
  *     arrives on AAudio's error callback of either stream, which only flags
  *     it: the event thread closes the stream and opens a new one on whatever
  *     the system now routes to.
- *   - AAudioStream_getTimestamp only from API 31 (see be_latency).
+ *   - AAudioStream_getTimestamp only from API 31 (see be_latency); below
+ *     it, presentation times are a frame-linear estimate (mai__est_update).
+ *   - A close stops both streams and waits for STOPPED first (be_close).
  *
  * The NIF functions, the event thread and the processor registry are in
  * ../common/mai_nif.c (shared with iOS); Java (the permission, devices) is
@@ -32,6 +34,7 @@
 #include <android/api-level.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #include "../common/mai_nif.c"
 #include "mai_jni.c"
@@ -55,6 +58,9 @@ static struct aaudio_api {
     aaudio_result_t (*openStream)(AAudioStreamBuilder *, AAudioStream **);
     aaudio_result_t (*builderDelete)(AAudioStreamBuilder *);
     aaudio_result_t (*requestStart)(AAudioStream *);
+    aaudio_result_t (*requestStop)(AAudioStream *);
+    aaudio_stream_state_t (*getState)(AAudioStream *);
+    aaudio_result_t (*waitForStateChange)(AAudioStream *, aaudio_stream_state_t, aaudio_stream_state_t *, int64_t);
     aaudio_result_t (*close)(AAudioStream *);
     aaudio_result_t (*read)(AAudioStream *, void *, int32_t, int64_t);
     int32_t (*getSampleRate)(AAudioStream *);
@@ -120,6 +126,9 @@ static const char *be_load(void) {
     S(openStream, "AAudioStreamBuilder_openStream");
     S(builderDelete, "AAudioStreamBuilder_delete");
     S(requestStart, "AAudioStream_requestStart");
+    S(requestStop, "AAudioStream_requestStop");
+    S(getState, "AAudioStream_getState");
+    S(waitForStateChange, "AAudioStream_waitForStateChange");
     S(close, "AAudioStream_close");
     S(read, "AAudioStream_read");
     S(getSampleRate, "AAudioStream_getSampleRate");
@@ -160,18 +169,22 @@ static int64_t frames_ns(const mai_stream *s, int64_t frames) {
 
 /* ── The audio callbacks (no lock, no allocation, no JNI) ──────────────── */
 
-/* When the output block about to be rendered is heard: from the anchor
- * be_poll publishes (AAudio timestamps, API 31+), else `t` plus the
- * buffer. */
-static int64_t out_present(mai_stream *s, int64_t t) {
+/* When the output block about to be rendered (stream frame s->frame, the
+ * callback began at `t0`) is heard: from the anchor be_poll publishes
+ * (AAudio timestamps, API 31+), else `t0` plus the buffer, fitted to a
+ * frame-linear line (mai__est_update: the wake time jitters by a burst). */
+static int64_t out_present(mai_stream *s, int64_t t0) {
     if (s->present == MAI_PRESENT_TIMESTAMP) return mai__present_from_anchor(s, s->frame);
-    return t + atomic_load_explicit(&s->out_latency_ns, memory_order_relaxed);
+    int64_t raw = t0 + atomic_load_explicit(&s->out_latency_ns, memory_order_relaxed);
+    return mai__est_update(&s->out_est, s->frame, raw, s->rate);
 }
 
 /* When the first of `n` input frames delivered at `t0` was captured: the
- * block, plus the input's own latency (a burst) before it. */
+ * block, plus the input's own latency (a burst) before it, fitted to a
+ * frame-linear line like out_present's. */
 static int64_t in_estimate(mai_stream *s, int64_t t0, int32_t n) {
-    return t0 - frames_ns(s, n) - atomic_load_explicit(&s->in_latency_ns, memory_order_relaxed);
+    int64_t raw = t0 - frames_ns(s, n) - atomic_load_explicit(&s->in_latency_ns, memory_order_relaxed);
+    return mai__est_update(&s->in_est, s->frame, raw, s->rate);
 }
 
 static aaudio_data_callback_result_t on_data(AAudioStream *st, void *user, void *audio, int32_t n) {
@@ -229,7 +242,9 @@ static int32_t ring_take(android_side *d, float *dst, int32_t n, int32_t ich) {
  * input that delivers in bursts larger than the output's callbacks doesn't
  * come short between them; more than the limit left over (a stall, clock
  * drift) and the oldest is dropped, back to the cushion. A block longer
- * than `block` is processed in pieces. */
+ * than `block` is processed in pieces. Input capture times are a
+ * frame-linear line over the input's position (ring_w: the newest frame in
+ * the ring was captured about in_latency ago). */
 static aaudio_data_callback_result_t on_duplex(AAudioStream *st, void *user, void *audio, int32_t n) {
     (void)st;
     mai_stream *s = user;
@@ -241,18 +256,19 @@ static aaudio_data_callback_result_t on_duplex(AAudioStream *st, void *user, voi
     if (!d->primed && fill >= (int64_t)n + d->keep) d->primed = true;
     if (d->primed && fill > (int64_t)n + d->limit) d->ring_r += fill - n - d->keep;
     int64_t in_latency = atomic_load_explicit(&s->in_latency_ns, memory_order_relaxed);
+    if (d->ring_w > 0) mai__est_update(&s->in_est, d->ring_w, t0 - in_latency, s->rate);
+    int64_t out0 = out_present(s, t0);
     float *out = audio;
     for (int32_t off = 0; off < n;) {
         int32_t c = n - off < d->block_frames ? n - off : d->block_frames;
-        /* the newest frame in the ring was captured about in_latency ago */
-        int64_t in_at = t0 - in_latency - frames_ns(s, d->ring_w - d->ring_r);
+        int64_t in_at = s->in_est.ns ? mai__est_time(&s->in_est, d->ring_r, s->rate) : t0 - in_latency;
         int32_t r = d->primed ? ring_take(d, d->block, c, ich) : 0;
         if (r < c) {
             memset(d->block + (size_t)r * (size_t)ich, 0, sizeof(float) * (size_t)(c - r) * (size_t)ich);
             if (d->primed) atomic_fetch_add_explicit(&s->in_underflows, 1, memory_order_relaxed);
         }
-        int64_t off_ns = frames_ns(s, off);
-        mai__process(s, d->block, out + (size_t)off * (size_t)s->channels, c, t0, in_at, out_present(s, t0 + off_ns));
+        int64_t out_at = out0 ? out0 + frames_ns(s, off) : 0;
+        mai__process(s, d->block, out + (size_t)off * (size_t)s->channels, c, t0, in_at, out_at);
         off += c;
     }
     atomic_store_explicit(&d->waiting, (int32_t)(d->ring_w - d->ring_r), memory_order_relaxed);
@@ -397,10 +413,22 @@ static const char *java_checks(mai_stream *s, int32_t *out_dev, int32_t *in_dev)
     return err;
 }
 
+/* Streams that never started, or that be_close stopped. */
 static void close_streams(AAudioStream *out, AAudioStream *in) {
-    /* (close stops a stream first; no callback runs once it returns) */
     if (out) A.close(out);
     if (in) A.close(in);
+}
+
+/* Stop `st` and wait (up to a second) until it has; false if it still
+ * hadn't then. A stream that can't stop (disconnected) is left as it is. */
+static bool stop_one(AAudioStream *st) {
+    if (!st || A.requestStop(st) != AAUDIO_OK) return true;
+    aaudio_stream_state_t state = A.getState(st);
+    for (int i = 0; i < 10 && state != AAUDIO_STREAM_STATE_STOPPED && state != AAUDIO_STREAM_STATE_DISCONNECTED; i++) {
+        aaudio_result_t r = A.waitForStateChange(st, state, &state, 100000000LL);
+        if (r != AAUDIO_OK && r != AAUDIO_ERROR_TIMEOUT) return true;
+    }
+    return state == AAUDIO_STREAM_STATE_STOPPED || state == AAUDIO_STREAM_STATE_DISCONNECTED;
 }
 
 static void duplex_free(android_side *d) {
@@ -522,9 +550,17 @@ static const char *be_start(mai_stream *s) {
     return NULL;
 }
 
-/* The output (whose callback reads the input) first, then the input. */
+/* Stop both streams, the output (whose callback reads the input) first,
+ * before either closes, then free the duplex ring: a callback can still run
+ * after requestStop returns, and on Android 9 and earlier even after close
+ * (Oboe's notes), and a late one would render after STOPPED into freed
+ * memory. Then Oboe's pause before close (kDelayBeforeCloseMillis). */
 static void be_close(mai_stream *s) {
     android_side *d = side_of(s);
+    bool out_stopped = stop_one(s->be), in_stopped = stop_one(s->be2);
+    if ((!out_stopped || !in_stopped) && !s->last_error[0])
+        mai__set_error(s, "close: AAudio had not stopped the stream after 1 s");
+    usleep(10000);
     close_streams(s->be, s->be2);
     s->be = s->be2 = NULL;
     duplex_free(d);

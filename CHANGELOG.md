@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+- Android 8-11: `present_ns` (output and input) is a frame-linear estimate:
+  the callbacks' raw times (wake time plus the buffer) fitted to a line that
+  a slow correction (1 s time constant) keeps on the device's clock, so
+  consecutive blocks are `frames / rate` apart instead of following the
+  callback's wake-up jitter (up to a burst). A single late wake is ignored;
+  two raw times in a row over 20 ms off (a stall, an underrun's lost time)
+  start a new line. The duplex input, which has no timestamps on any API
+  level, uses the same estimate on its own position. (MOB-549)
+- Android: a stream's AAudio streams are stopped, and AAudio has reported
+  them stopped, before they close and the duplex ring is freed: a late
+  callback could otherwise run after `STOPPED` into freed memory. (MOB-547)
+- iOS: after a media-services reset the session's category, mode, rate, IO
+  buffer and preferred input are set again when the streams reopen
+  (before, a reopened input or `:voice` stream could run without
+  PlayAndRecord or VoiceChat). (MOB-547)
+- iOS: the preferred input follows the open input streams: when one that
+  asked for a device closes, the newest remaining stream's device (or the
+  system's choice) is preferred within 100 ms. (MOB-547)
+
 ## 0.1.0
 
 - C ABI `priv/include/mob_audio_io.h` (ABI 1): `mai_register`,
