@@ -421,24 +421,26 @@ static uint32_t lcg(uint32_t *x) {
  * carry two bursts, and the device clock runs 40 ppm fast of the host's.
  * After a second, consecutive estimates are `n` frames' time apart within
  * the loop's correction (jitter * n / (rate * tau)), where the raw times
- * swing by the jitter; the line stays within the jitter of the truth; and
- * after a 50 ms stall it is back within the jitter at the next callback. */
+ * swing by the jitter; the line stays within the jitter of the truth,
+ * through one wake 35 ms late (the buffer covered it); and after a 50 ms
+ * stall (every later frame heard 50 ms later) it is back within the
+ * jitter from the second callback on. */
 static void test_estimate(void) {
     const int32_t rate = 48000, burst = 240;
     const int64_t jitter_max = 5000000, latency = 10000000, t_start = 1000000000000LL;
-    const int stall_at = 20 * rate / burst;
-    mai_est e = {0, 0, 0};
+    const int late_at = 10 * rate / burst, stall_at = 20 * rate / burst;
+    mai_est e = {0};
     uint32_t x = 1;
     int64_t frame = 0, prev_frame = 0, prev_at = 0, prev_raw = 0, stall = 0;
     int64_t worst_step = 0, worst_raw_step = 0, err_min = INT64_MAX, err_max = INT64_MIN;
     int steps = 0, after_stall_ok = 0;
     for (int k = 0; k < 30 * rate / burst; k++) {
         int32_t n = lcg(&x) % 8 == 0 ? 2 * burst : burst;
-        if (k == stall_at) stall = 50000000; /* an underrun: every later frame is heard 50 ms later */
+        if (k == stall_at) stall = 50000000;
         int64_t truth = t_start + stall + latency + (int64_t)((double)frame * 1e9 / rate / (1 + 40e-6));
-        int64_t raw = truth + (int64_t)(lcg(&x) % (uint32_t)jitter_max);
+        int64_t raw = truth + (int64_t)(lcg(&x) % (uint32_t)jitter_max) + (k == late_at ? 35000000 : 0);
         int64_t at = mai__est_update(&e, frame, raw, rate);
-        if ((k == stall_at || k == stall_at + 1) && at - truth >= -1000 && at - truth <= jitter_max) after_stall_ok++;
+        if ((k == stall_at + 1 || k == stall_at + 2) && at - truth >= -1000 && at - truth <= jitter_max) after_stall_ok++;
         bool settled = k >= rate / burst && (k < stall_at || k > stall_at + rate / burst);
         if (settled) {
             int64_t ideal = mai__frame_time_ns(0, 0, frame - prev_frame, rate);
@@ -465,12 +467,12 @@ static void test_estimate(void) {
 
     /* the loop's arithmetic, and a frame no newer than the last update's:
      * the line's time, the line unchanged */
-    mai_est f = {0, 0, 0};
+    mai_est f = {0};
     CHECK(mai__est_update(&f, 4800, 2000000000LL, rate) == 2000000000LL);
     CHECK(mai__est_update(&f, 9600, 2100000000LL + 3000000, rate) == 2100000000LL + 300000);
     CHECK(mai__est_update(&f, 9600, 2200000000LL, rate) == 2100000000LL + 300000);
     CHECK(mai__est_time(&f, 14400, rate) == 2200000000LL + 300000);
-    mai_est none = {0, 0, 0};
+    mai_est none = {0};
     CHECK(mai__est_time(&none, 100, rate) == 0);
     CHECK(mai__est_update(&none, 100, 777, 0) == 777); /* no rate: the raw time */
 }

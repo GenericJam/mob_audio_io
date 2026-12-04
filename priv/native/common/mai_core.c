@@ -80,6 +80,7 @@ enum { MAI_PRESENT_NONE = 0, MAI_PRESENT_TIMESTAMP = 1, MAI_PRESENT_ESTIMATE = 2
 typedef struct {
     int64_t frame, ns;
     int64_t last; /* the frame of the last update */
+    bool off;     /* the last raw time was off the line (and ignored) */
 } mai_est;
 
 typedef struct {
@@ -424,9 +425,10 @@ MAI_HELPER int64_t mai__present_from_anchor(mai_stream *s, int64_t frame) {
  * each raw time, so between two updates `n` frames apart the times differ
  * by n / rate plus err * n / (rate * tau), err being the raw time's
  * distance from the line (at most the jitter). The loop also follows the
- * device clock's drift from the host's. A raw time further than
- * MAI_EST_SLIP_NS plus two blocks from the line (a stall, an underrun's
- * lost time) starts a new line there. */
+ * device clock's drift from the host's. Two raw times in a row further
+ * than MAI_EST_SLIP_NS plus two blocks from the line (a stall, an
+ * underrun's lost time) start a new line at the second; a single one (a
+ * late wake the buffer covered) is ignored. */
 #define MAI_EST_TAU_MS 1000
 #define MAI_EST_SLIP_NS 20000000LL
 
@@ -451,11 +453,18 @@ MAI_HELPER int64_t mai__est_update(mai_est *e, int64_t frame, int64_t raw, int32
             int64_t corr = n >= span ? err : err * n / span;
             e->ns += corr;
             e->last = frame;
+            e->off = false;
             return at + corr;
+        }
+        if (!e->off) {
+            e->last = frame;
+            e->off = true;
+            return at;
         }
     }
     e->frame = e->last = frame;
     e->ns = raw;
+    e->off = false;
     return raw;
 }
 

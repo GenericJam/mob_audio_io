@@ -6,8 +6,10 @@
   the callbacks' raw times (wake time plus the buffer) fitted to a line that
   a slow correction (1 s time constant) keeps on the device's clock, so
   consecutive blocks are `frames / rate` apart instead of following the
-  callback's wake-up jitter (up to a burst). A stall or an underrun's lost
-  time (over 20 ms) starts a new line. (MOB-549)
+  callback's wake-up jitter (up to a burst). A single late wake is ignored;
+  two raw times in a row over 20 ms off (a stall, an underrun's lost time)
+  start a new line. The duplex input, which has no timestamps on any API
+  level, uses the same estimate on its own position. (MOB-549)
 - Android: a stream's AAudio streams are stopped, and AAudio has reported
   them stopped, before they close and the duplex ring is freed: a late
   callback could otherwise run after `STOPPED` into freed memory. (MOB-547)

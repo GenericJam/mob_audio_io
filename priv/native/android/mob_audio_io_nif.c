@@ -419,15 +419,16 @@ static void close_streams(AAudioStream *out, AAudioStream *in) {
     if (in) A.close(in);
 }
 
-/* Stop `st` and wait (up to a second) until it has. A stream that can't
- * stop (disconnected) is left as it is. */
-static void stop_one(AAudioStream *st) {
-    if (!st || A.requestStop(st) != AAUDIO_OK) return;
+/* Stop `st` and wait (up to a second) until it has; false if it still
+ * hadn't then. A stream that can't stop (disconnected) is left as it is. */
+static bool stop_one(AAudioStream *st) {
+    if (!st || A.requestStop(st) != AAUDIO_OK) return true;
     aaudio_stream_state_t state = A.getState(st);
     for (int i = 0; i < 10 && state != AAUDIO_STREAM_STATE_STOPPED && state != AAUDIO_STREAM_STATE_DISCONNECTED; i++) {
         aaudio_result_t r = A.waitForStateChange(st, state, &state, 100000000LL);
-        if (r != AAUDIO_OK && r != AAUDIO_ERROR_TIMEOUT) return;
+        if (r != AAUDIO_OK && r != AAUDIO_ERROR_TIMEOUT) return true;
     }
+    return state == AAUDIO_STREAM_STATE_STOPPED || state == AAUDIO_STREAM_STATE_DISCONNECTED;
 }
 
 static void duplex_free(android_side *d) {
@@ -556,8 +557,8 @@ static const char *be_start(mai_stream *s) {
  * memory. Then Oboe's pause before close (kDelayBeforeCloseMillis). */
 static void be_close(mai_stream *s) {
     android_side *d = side_of(s);
-    stop_one(s->be);
-    stop_one(s->be2);
+    bool out_stopped = stop_one(s->be), in_stopped = stop_one(s->be2);
+    if (!out_stopped || !in_stopped) mai__set_error(s, "close: AAudio had not stopped the stream after 1 s");
     usleep(10000);
     close_streams(s->be, s->be2);
     s->be = s->be2 = NULL;

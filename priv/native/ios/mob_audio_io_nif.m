@@ -265,48 +265,60 @@ static const char *wanted_input(void) {
     return uid;
 }
 
-/* (g_lock held, the session PlayAndRecord and active) Prefer wanted_input():
- * its port, or back to the system's choice when no open stream asks for
- * one. `s`: the stream opening, which gets the error when the port is its
- * own (else, and from the event thread with NULL, it is logged). NULL or
- * "invalid_device". */
-static const char *prefer_input(mai_stream *s) {
-    const char *uid = wanted_input();
-    bool own = s && uid == (s->dir == MAI_DIR_DUPLEX ? s->want_in_device : s->want_device);
+/* (g_lock held) Make `uid` the session's preferred input ("": back to the
+ * system's choice); whether it is now. g_pref_uid records it only then, so
+ * follow_preferred_input tries a missing port again. The detail of a
+ * failure goes to `s` (NULL: logged). */
+static bool set_preferred_input(const char *uid, mai_stream *s) {
     AVAudioSession *as = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    snprintf(g_pref_uid, sizeof g_pref_uid, "%s", uid);
+    bool ok = false;
     if (!uid[0]) {
         if (as.preferredInput) [as setPreferredInput:nil error:nil];
-        return NULL;
-    }
-    NSString *want = [NSString stringWithUTF8String:uid];
-    NSArray<AVAudioSessionPortDescription *> *ports = as.availableInputs;
-    for (AVAudioSessionPortDescription *p in ports) {
-        if (![p.UID isEqualToString:want]) continue;
-        if (![as setPreferredInput:p error:&err]) {
-            set_ns_error(own ? s : NULL, "setPreferredInput", err);
-            return own ? "invalid_device" : NULL;
+        ok = true;
+    } else {
+        NSString *want = [NSString stringWithUTF8String:uid];
+        NSArray<AVAudioSessionPortDescription *> *ports = as.availableInputs;
+        AVAudioSessionPortDescription *port = nil;
+        for (AVAudioSessionPortDescription *p in ports)
+            if ([p.UID isEqualToString:want]) port = p;
+        if (!port) {
+            char buf[MAI_ERRMAX];
+            snprintf(buf, sizeof buf, "no input port with UID %s (%lu available)", uid, (unsigned long)ports.count);
+            if (s) mai__set_error(s, buf);
+            else os_log(OS_LOG_DEFAULT, "[mob_audio_io] %{public}s", buf);
+        } else if (!(ok = [as setPreferredInput:port error:&err])) {
+            set_ns_error(s, "setPreferredInput", err);
         }
-        return NULL;
     }
-    char buf[MAI_ERRMAX];
-    snprintf(buf, sizeof buf, "no input port with UID %s (%lu available)", uid, (unsigned long)ports.count);
-    if (!own) {
-        os_log(OS_LOG_DEFAULT, "[mob_audio_io] %{public}s", buf);
-        return NULL;
-    }
-    mai__set_error(s, buf);
-    return "invalid_device";
+    if (ok) snprintf(g_pref_uid, sizeof g_pref_uid, "%s", uid);
+    return ok;
 }
 
+/* (g_lock held, the session PlayAndRecord and active) Prefer wanted_input().
+ * `s`: the stream opening, which fails with "invalid_device" when the port
+ * is its own and can't be preferred (another stream's is only logged).
+ * NULL or "invalid_device". */
+static const char *prefer_input(mai_stream *s) {
+    const char *uid = wanted_input();
+    bool own = uid == (s->dir == MAI_DIR_DUPLEX ? s->want_in_device : s->want_device);
+    return (set_preferred_input(uid, own ? s : NULL) || !own) ? NULL : "invalid_device";
+}
+
+static int64_t g_pref_retry_at; /* (g_lock) */
+
 /* (g_lock held) An input stream that asked for a device may have closed
- * (mai_nif.c has no close hook): prefer what the open ones ask for now. */
+ * (mai_nif.c has no close hook), or its port come back: prefer what the
+ * open ones ask for now. A port that can't be preferred is tried again
+ * after FOLLOW_RETRY_NS. */
 static void follow_preferred_input(void) {
     if (!g_session_active || !g_session_applied || !g_applied.record) return;
-    if (strcmp(wanted_input(), g_pref_uid) == 0) return;
+    const char *uid = wanted_input();
+    if (strcmp(uid, g_pref_uid) == 0) return;
+    int64_t now = mai_now_ns();
+    if (now < g_pref_retry_at) return;
     @autoreleasepool {
-        prefer_input(NULL);
+        if (!set_preferred_input(uid, NULL)) g_pref_retry_at = now + FOLLOW_RETRY_NS;
     }
 }
 
