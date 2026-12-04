@@ -107,9 +107,11 @@ typedef struct mai_time {
      * the output (the speaker, the headphones); capture, when the block's
      * first frame reached the input. From the platform's timestamps where
      * they exist (iOS AudioTimeStamp.mHostTime plus the session's latency,
-     * AAudio timestamps on Android 12+), an estimate from the buffer size
-     * elsewhere (Android 8-11, see MobAudioIo.status/0 `present`). 0 while
-     * unknown (a stream's first callbacks on Android 12+). */
+     * AAudio timestamps on Android 12+), an estimate elsewhere (Android
+     * 8-11: the callbacks' times plus the buffer, fitted to a line, so
+     * consecutive blocks are frames / rate apart; see MobAudioIo.status/0
+     * `present`). 0 while unknown (a stream's first callbacks on Android
+     * 12+). */
     int64_t present_ns;
     int32_t rate;     /* frames per second, the device's own rate */
     int32_t channels; /* interleaved channels in this buffer (`out` or `in`) */

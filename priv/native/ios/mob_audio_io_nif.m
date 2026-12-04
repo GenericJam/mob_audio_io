@@ -24,12 +24,15 @@
  *     turns bus 0 off; a duplex stream pulls bus 1 in the render callback).
  *     preset :voice is the VoiceProcessingIO unit (echo cancellation).
  *   - An input device is a port UID (setPreferredInput:); iOS routes the
- *     output itself, so an output device is :unsupported.
+ *     output itself, so an output device is :unsupported. The session has
+ *     one preferred input: the newest open input stream's that asks for
+ *     one, followed from the event thread when one closes.
  *   - Interruptions, route changes and media-services resets arrive as
  *     notifications on another thread, which only flag each open stream:
  *     the event thread (../common/mai_nif.c) closes the unit when an
  *     interruption begins, reopens it when it ends, and rebuilds a stream
- *     whose unit runs at another rate than the session's now.
+ *     whose unit runs at another rate than the session's now. A reset
+ *     also makes the next apply_session set everything again.
  *   - The session is deactivated (other apps get their audio back) when the
  *     last stream closes.
  */
@@ -46,6 +49,8 @@ static bool g_session_applied;         /* g_applied is what the session was set 
 static mai_apple_session g_applied;    /* (g_lock) */
 static _Atomic int32_t g_unit_rate[MAI_MAX_STREAMS]; /* each slot's running unit's rate, 0: none */
 static _Atomic bool g_observing;
+static _Atomic bool g_session_reset;   /* media services were reset: apply_session starts fresh */
+static char g_pref_uid[MAI_DEVICE_MAX]; /* the port UID prefer_input last asked for, "": none (g_lock) */
 
 static const char *be_platform(void) { return "ios"; }
 
@@ -137,6 +142,10 @@ static void observe_session(void) {
                      queue:nil
                 usingBlock:^(NSNotification *n) {
                   (void)n;
+                  /* the session lost its category, mode, rate, IO buffer
+                   * and preferred input: set them all again (before the
+                   * streams hear of it and reopen) */
+                  atomic_store(&g_session_reset, true);
                   flag_all(MAI_PF_RESET);
                 }];
 }
@@ -165,6 +174,10 @@ static const char *apply_session(mai_stream *s, bool activate) {
         AVAudioSession *as = [AVAudioSession sharedInstance];
         NSError *err = nil;
         mai_apple_session want = mai_apple_session_for(g_streams, MAI_MAX_STREAMS, as.sampleRate);
+        if (atomic_exchange(&g_session_reset, false)) {
+            g_session_applied = false;
+            g_pref_uid[0] = 0;
+        }
         bool fresh = !g_session_applied;
         if (fresh || want.record != g_applied.record || want.mix != g_applied.mix || want.mode != g_applied.mode) {
             AVAudioSessionCategory cat = want.record ? AVAudioSessionCategoryPlayAndRecord : AVAudioSessionCategoryPlayback;
@@ -233,19 +246,37 @@ static bool record_granted(void) {
 #pragma clang diagnostic pop
 }
 
-/* (g_lock held, the session PlayAndRecord and active) The input s asked for
- * (a port UID), or back to the system's choice when no open stream asks
- * for one. NULL or "invalid_device". */
+/* (g_lock held) The input port UID the session should prefer: the newest
+ * open input stream's (the highest generation: the one opening) that asks
+ * for one, "" when none does. One session serves every stream, so inputs
+ * asking for different devices all get the newest one's. */
+static const char *wanted_input(void) {
+    const char *uid = "";
+    uint32_t gen = 0;
+    for (int i = 0; i < MAI_MAX_STREAMS; i++) {
+        mai_stream *t = &g_streams[i];
+        if (!atomic_load(&t->open) || !(t->dir & MAI_DIR_IN)) continue;
+        const char *u = t->dir == MAI_DIR_DUPLEX ? t->want_in_device : t->want_device;
+        if (u[0] && t->gen >= gen) {
+            uid = u;
+            gen = t->gen;
+        }
+    }
+    return uid;
+}
+
+/* (g_lock held, the session PlayAndRecord and active) Prefer wanted_input():
+ * its port, or back to the system's choice when no open stream asks for
+ * one. `s`: the stream opening, which gets the error when the port is its
+ * own (else, and from the event thread with NULL, it is logged). NULL or
+ * "invalid_device". */
 static const char *prefer_input(mai_stream *s) {
-    const char *uid = s->dir == MAI_DIR_DUPLEX ? s->want_in_device : s->want_device;
+    const char *uid = wanted_input();
+    bool own = s && uid == (s->dir == MAI_DIR_DUPLEX ? s->want_in_device : s->want_device);
     AVAudioSession *as = [AVAudioSession sharedInstance];
     NSError *err = nil;
+    snprintf(g_pref_uid, sizeof g_pref_uid, "%s", uid);
     if (!uid[0]) {
-        for (int i = 0; i < MAI_MAX_STREAMS; i++) {
-            mai_stream *t = &g_streams[i];
-            if (t == s || !atomic_load(&t->open) || !(t->dir & MAI_DIR_IN)) continue;
-            if ((t->dir == MAI_DIR_DUPLEX ? t->want_in_device : t->want_device)[0]) return NULL;
-        }
         if (as.preferredInput) [as setPreferredInput:nil error:nil];
         return NULL;
     }
@@ -254,15 +285,29 @@ static const char *prefer_input(mai_stream *s) {
     for (AVAudioSessionPortDescription *p in ports) {
         if (![p.UID isEqualToString:want]) continue;
         if (![as setPreferredInput:p error:&err]) {
-            set_ns_error(s, "setPreferredInput", err);
-            return "invalid_device";
+            set_ns_error(own ? s : NULL, "setPreferredInput", err);
+            return own ? "invalid_device" : NULL;
         }
         return NULL;
     }
     char buf[MAI_ERRMAX];
     snprintf(buf, sizeof buf, "no input port with UID %s (%lu available)", uid, (unsigned long)ports.count);
+    if (!own) {
+        os_log(OS_LOG_DEFAULT, "[mob_audio_io] %{public}s", buf);
+        return NULL;
+    }
     mai__set_error(s, buf);
     return "invalid_device";
+}
+
+/* (g_lock held) An input stream that asked for a device may have closed
+ * (mai_nif.c has no close hook): prefer what the open ones ask for now. */
+static void follow_preferred_input(void) {
+    if (!g_session_active || !g_session_applied || !g_applied.record) return;
+    if (strcmp(wanted_input(), g_pref_uid) == 0) return;
+    @autoreleasepool {
+        prefer_input(NULL);
+    }
 }
 
 /* ── The unit ──────────────────────────────────────────────────────────── */
@@ -359,11 +404,12 @@ static int32_t be_xruns(mai_stream *s) { return (int32_t)atomic_load(&s->be_xrun
 static void be_tune(mai_stream *s) { (void)s; }
 
 /* The route's latency can change under a running unit (a headset): keep
- * the callback's copies current. And the session follows the open
- * streams: one may have closed. */
+ * the callback's copies current. And the session and its preferred input
+ * follow the open streams: one may have closed. */
 static void be_poll(mai_stream *s) {
     refresh_latencies(s);
     follow_open_streams();
+    follow_preferred_input();
 }
 
 /* What a frame waits: output, after the render; input, before the capture. */

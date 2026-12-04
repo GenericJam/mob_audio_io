@@ -16,7 +16,8 @@
  *   timing     the clock (mai_now_ns), the presentation-time anchor a normal
  *              thread publishes and the audio thread reads (a seqlock), and
  *              the arithmetic both platforms use to turn a timestamp into a
- *              block's presentation time.
+ *              block's presentation time, and the frame-linear estimate
+ *              Android 8-11 uses without timestamps.
  *   posts      per stream, a single-producer single-consumer ring the audio
  *              thread writes (mai_post) and the event thread drains.
  *   decode     a file decode's chunking, mono fold, length cap, cancel flag
@@ -73,6 +74,14 @@ enum {
 /* Where mai_time.present_ns comes from (status/0 `present`). */
 enum { MAI_PRESENT_NONE = 0, MAI_PRESENT_TIMESTAMP = 1, MAI_PRESENT_ESTIMATE = 2 };
 
+/* A frame-linear clock fitted to noisy per-callback times (mai__est_update):
+ * stream frame `frame` at `ns` (0: none yet). Only the audio thread touches
+ * it. */
+typedef struct {
+    int64_t frame, ns;
+    int64_t last; /* the frame of the last update */
+} mai_est;
+
 typedef struct {
     char name[MAI_NAME_MAX];
     mai_processor p;
@@ -124,6 +133,7 @@ typedef struct mai_stream {
     int64_t be_frame0; /* the stream clock when this platform stream started */
     int64_t last_cb_ns;
     double last_sample_time, last_frames; /* iOS: gaps in the device's sample time */
+    mai_est out_est, in_est;              /* Android 8-11: the presentation-time estimates */
     /* The presentation-time anchor: stream-clock frame `anchor_frame` was
      * (or will be) presented at `anchor_ns`. One normal thread writes it
      * (mai__set_anchor), the audio thread reads it (mai__get_anchor). */
@@ -343,6 +353,8 @@ static void mai__reset_callback_state(mai_stream *s) {
     s->last_cb_ns = 0;
     s->last_sample_time = -1;
     s->be_frame0 = s->frame;
+    memset(&s->out_est, 0, sizeof s->out_est);
+    memset(&s->in_est, 0, sizeof s->in_est);
     atomic_store(&s->anchor_ns, 0);
 }
 
@@ -399,6 +411,52 @@ static bool mai__get_anchor(mai_stream *s, int64_t *frame, int64_t *ns) {
 MAI_HELPER int64_t mai__present_from_anchor(mai_stream *s, int64_t frame) {
     int64_t af, an;
     return mai__get_anchor(s, &af, &an) ? mai__frame_time_ns(af, an, frame, s->rate) : 0;
+}
+
+/* ── The estimate (Android 8-11) ───────────────────────────────────────── */
+
+/* Without device timestamps a block's presentation time is the callback's
+ * wake time plus the buffer, and the wake time jitters by up to a burst
+ * (gap_max ≈ 10 ms for a 5 ms burst on the moto e), so consecutive blocks
+ * would not advance by frames / rate (MOB-549). The estimate is a line
+ * through those raw times instead: an anchor, moved by a slow correction
+ * (a first-order loop, time constant MAI_EST_TAU_MS of stream time) toward
+ * each raw time, so between two updates `n` frames apart the times differ
+ * by n / rate plus err * n / (rate * tau), err being the raw time's
+ * distance from the line (at most the jitter). The loop also follows the
+ * device clock's drift from the host's. A raw time further than
+ * MAI_EST_SLIP_NS plus two blocks from the line (a stall, an underrun's
+ * lost time) starts a new line there. */
+#define MAI_EST_TAU_MS 1000
+#define MAI_EST_SLIP_NS 20000000LL
+
+/* When `frame` is presented on e's line (0: no line yet). */
+MAI_HELPER int64_t mai__est_time(const mai_est *e, int64_t frame, int32_t rate) {
+    return e->ns ? mai__frame_time_ns(e->frame, e->ns, frame, rate) : 0;
+}
+
+/* Fit `raw`, the noisy presentation time of stream frame `frame`, into e;
+ * the line's time for `frame`. A frame no newer than the last update's
+ * leaves the line as it is. */
+MAI_HELPER int64_t mai__est_update(mai_est *e, int64_t frame, int64_t raw, int32_t rate) {
+    if (rate <= 0) return raw;
+    int64_t n = frame - e->last;
+    if (e->ns && n >= 0) {
+        int64_t at = mai__frame_time_ns(e->frame, e->ns, frame, rate);
+        if (n == 0) return at;
+        int64_t err = raw - at;
+        int64_t slip = MAI_EST_SLIP_NS + 2 * mai__frame_time_ns(0, 0, n, rate);
+        if (err <= slip && err >= -slip) {
+            int64_t span = (int64_t)rate * MAI_EST_TAU_MS / 1000;
+            int64_t corr = n >= span ? err : err * n / span;
+            e->ns += corr;
+            e->last = frame;
+            return at + corr;
+        }
+    }
+    e->frame = e->last = frame;
+    e->ns = raw;
+    return raw;
 }
 
 /* ── The audio callback ────────────────────────────────────────────────── */

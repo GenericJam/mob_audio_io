@@ -21,7 +21,7 @@ defmodule MobAudioIo do
   | `devices/1` | `AudioManager.getDevices` (JNI) | `AVAudioSession` inputs, the current route's outputs | `{:error, :unsupported}` |
   | `decode_stream/3`, `decode/2` | `AMediaExtractor` + `AMediaCodec` | `ExtAudioFile` | `{:error, :unsupported}` |
   | `device:` (output) | an AAudio device id | `{:error, :unsupported}` (iOS routes output itself) | |
-  | Presentation time | AAudio timestamps on 12+; an estimate from the buffer on 8-11 | `AudioTimeStamp.mHostTime` + the session's latency | |
+  | Presentation time | AAudio timestamps on 12+; on 8-11 an estimate from the callbacks and the buffer, frame-linear | `AudioTimeStamp.mHostTime` + the session's latency | |
 
   `MobAudioIo.Fake` runs all of it on the host for tests.
 
@@ -254,6 +254,10 @@ defmodule MobAudioIo do
     * `:device`: a device from `devices/1` (the input's for `:input`, the
       output's otherwise); `nil` (default) for the system's choice.
     * `:input_device` (duplex): the input's device.
+
+  iOS has one input for every stream (the session's preferred input): the
+  newest open input stream's device, when one asks for a device, else the
+  system's choice. When that stream closes, the next newest's applies.
 
   The stream closes when `owner` exits.
   """
