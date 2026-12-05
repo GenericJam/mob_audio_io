@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## 0.1.1
 
 - Android 8-11: `present_ns` (output and input) is a frame-linear estimate:
   the callbacks' raw times (wake time plus the buffer) fitted to a line that
